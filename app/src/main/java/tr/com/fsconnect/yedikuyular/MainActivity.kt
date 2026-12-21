@@ -1,11 +1,13 @@
 package tr.com.fsconnect.yedikuyular
 
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Bundle
 import android.util.Log
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -33,16 +35,40 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.ui.PlayerView
 import com.google.android.material.button.MaterialButton
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.cert.CertPathValidatorException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
 import javax.net.ssl.SSLHandshakeException
 
 @OptIn(UnstableApi::class)
 class MainActivity : AppCompatActivity() {
 
+    private data class CameraItem(
+        val name: String,
+        val url: String
+    )
+
     private var player: ExoPlayer? = null
-    private var currentStreamUrl: String = URL_MERKEZ
+    private var cameras: List<CameraItem> = DEFAULT_CAMERAS
+    private var currentStreamUrl: String = DEFAULT_CAMERAS.first().url
     private var isFullscreen: Boolean = false
     private var hasPlaybackError: Boolean = false
+    private var hasCachedList: Boolean = false
+
+    private val cameraButtons = mutableListOf<Pair<CameraItem, MaterialButton>>()
+    private val networkExecutor = Executors.newSingleThreadExecutor()
+
+    @Volatile
+    private var isFetchingCameras: Boolean = false
+
+    @Volatile
+    private var pendingReloadAfterFetch: Boolean = false
 
     private var insetLeft = 0
     private var insetTop = 0
@@ -60,10 +86,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnExitFullscreen: MaterialButton
     private lateinit var controlsSection: ScrollView
     private lateinit var tvStatus: TextView
-    private lateinit var btnMerkez: MaterialButton
-    private lateinit var btnZirve: MaterialButton
+    private lateinit var cameraButtonsContainer: LinearLayout
     private lateinit var btnRefresh: MaterialButton
     private lateinit var btnFullscreen: MaterialButton
+    private lateinit var tvListInfo: TextView
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -117,27 +143,41 @@ class MainActivity : AppCompatActivity() {
         )
         setContentView(R.layout.activity_main)
 
-        currentStreamUrl = savedInstanceState?.getString(KEY_STREAM_URL) ?: URL_MERKEZ
-        isFullscreen = savedInstanceState?.getBoolean(KEY_FULLSCREEN)
-            ?: (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
-
         bindViews()
         setupInsets()
         setupBackNavigation()
         setupButtons()
 
-        updateCameraButtonStyles()
+        loadInitialCameras()
+
+        val savedUrl = savedInstanceState?.getString(KEY_STREAM_URL)
+        currentStreamUrl = if (!savedUrl.isNullOrBlank() && cameras.any { it.url == savedUrl }) {
+            savedUrl
+        } else {
+            cameras.first().url
+        }
+
+        isFullscreen = savedInstanceState?.getBoolean(KEY_FULLSCREEN)
+            ?: (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+
+        renderCameraButtons()
         applyFullscreenUi(isFullscreen)
     }
 
     override fun onStart() {
         super.onStart()
         initializePlayer()
+        fetchCamerasFromGitHub(reloadPlayerAfterUpdate = false)
     }
 
     override fun onStop() {
         super.onStop()
         releasePlayer()
+    }
+
+    override fun onDestroy() {
+        networkExecutor.shutdownNow()
+        super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -166,10 +206,10 @@ class MainActivity : AppCompatActivity() {
         btnExitFullscreen = findViewById(R.id.btnExitFullscreen)
         controlsSection = findViewById(R.id.controlsSection)
         tvStatus = findViewById(R.id.tvStatus)
-        btnMerkez = findViewById(R.id.btnMerkez)
-        btnZirve = findViewById(R.id.btnZirve)
+        cameraButtonsContainer = findViewById(R.id.cameraButtonsContainer)
         btnRefresh = findViewById(R.id.btnRefresh)
         btnFullscreen = findViewById(R.id.btnFullscreen)
+        tvListInfo = findViewById(R.id.tvListInfo)
     }
 
     private fun setupInsets() {
@@ -219,12 +259,224 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupButtons() {
-        btnMerkez.setOnClickListener { playStream(URL_MERKEZ) }
-        btnZirve.setOnClickListener { playStream(URL_ZIRVE) }
-        btnRefresh.setOnClickListener { playStream(currentStreamUrl, forceReload = true) }
-        btnRetry.setOnClickListener { playStream(currentStreamUrl, forceReload = true) }
+        btnRefresh.setOnClickListener {
+            refreshListAndStream()
+        }
+        btnRetry.setOnClickListener {
+            refreshListAndStream()
+        }
         btnFullscreen.setOnClickListener { enterFullscreen() }
         btnExitFullscreen.setOnClickListener { exitFullscreen() }
+    }
+
+    private fun refreshListAndStream() {
+        hasPlaybackError = false
+        hideError()
+        showLoading(true)
+        tvStatus.text = "Kamera listesi kontrol ediliyor..."
+        fetchCamerasFromGitHub(reloadPlayerAfterUpdate = true)
+    }
+
+    private fun loadInitialCameras() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val cachedJson = prefs.getString(KEY_CACHED_JSON, null)
+        val parsedCache = if (!cachedJson.isNullOrBlank()) parseCameraList(cachedJson) else emptyList()
+
+        if (parsedCache.isNotEmpty()) {
+            cameras = parsedCache
+            hasCachedList = true
+            tvListInfo.text = "Liste: Önbellek • ${cameras.size} kamera"
+        } else {
+            cameras = DEFAULT_CAMERAS
+            hasCachedList = false
+            tvListInfo.text = "Liste: Varsayılan • ${cameras.size} kamera"
+        }
+    }
+
+    private fun saveCachedJson(rawJson: String) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CACHED_JSON, rawJson)
+            .apply()
+        hasCachedList = true
+    }
+
+    private fun fetchCamerasFromGitHub(reloadPlayerAfterUpdate: Boolean) {
+        if (isFetchingCameras) {
+            if (reloadPlayerAfterUpdate) {
+                pendingReloadAfterFetch = true
+                btnRefresh.isEnabled = false
+                btnRetry.isEnabled = false
+            }
+            return
+        }
+
+        if (networkExecutor.isShutdown) {
+            if (reloadPlayerAfterUpdate) {
+                playStream(currentStreamUrl, forceReload = true)
+            }
+            return
+        }
+
+        isFetchingCameras = true
+        pendingReloadAfterFetch = reloadPlayerAfterUpdate
+        tvListInfo.text = "GitHub kamera listesi kontrol ediliyor..."
+        if (reloadPlayerAfterUpdate) {
+            btnRefresh.isEnabled = false
+            btnRetry.isEnabled = false
+        }
+
+        networkExecutor.execute {
+            var fetchedCameras: List<CameraItem>? = null
+            var rawJson: String? = null
+
+            try {
+                val requestUrl = URL("$CAMERA_LIST_URL?t=${System.currentTimeMillis()}")
+                val connection = (requestUrl.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 6_000
+                    readTimeout = 6_000
+                    useCaches = false
+                    setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
+                    setRequestProperty("Pragma", "no-cache")
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("User-Agent", "YedikuyularCanli/1.1")
+                }
+
+                try {
+                    val responseCode = connection.responseCode
+                    if (responseCode in 200..299) {
+                        val body = connection.inputStream
+                            .bufferedReader(Charsets.UTF_8)
+                            .use { it.readText() }
+                        val parsed = parseCameraList(body)
+                        if (parsed.isNotEmpty()) {
+                            fetchedCameras = parsed
+                            rawJson = body
+                        } else {
+                            Log.w(TAG, "kameralar.json boş veya geçersiz")
+                        }
+                    } else {
+                        Log.w(TAG, "kameralar.json HTTP hata: $responseCode")
+                    }
+                } finally {
+                    connection.disconnect()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "kameralar.json indirilemedi", e)
+            }
+
+            runOnUiThread {
+                val shouldReload = pendingReloadAfterFetch
+                pendingReloadAfterFetch = false
+                isFetchingCameras = false
+
+                if (isFinishing || isDestroyed) return@runOnUiThread
+
+                btnRefresh.isEnabled = true
+                btnRetry.isEnabled = true
+
+                val newCameras = fetchedCameras
+                val validJson = rawJson
+
+                if (newCameras != null && validJson != null) {
+                    saveCachedJson(validJson)
+                    val previousList = cameras
+                    cameras = newCameras
+                    val currentStillExists = cameras.any { it.url == currentStreamUrl }
+                    val listChanged = cameras != previousList
+
+                    if (!currentStillExists) {
+                        currentStreamUrl = cameras.first().url
+                    }
+
+                    if (listChanged || cameraButtons.isEmpty()) {
+                        renderCameraButtons()
+                    } else {
+                        updateCameraButtonStyles()
+                    }
+
+                    val timeText = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+                    tvListInfo.text = "Liste: GitHub güncel • ${cameras.size} kamera ($timeText)"
+
+                    if (!currentStillExists || shouldReload) {
+                        playStream(currentStreamUrl, forceReload = true)
+                    }
+                } else {
+                    val sourceLabel = if (hasCachedList) "önbellek" else "varsayılan"
+                    tvListInfo.text = "Liste güncellenemedi ($sourceLabel kullanılıyor)"
+                    if (shouldReload) {
+                        playStream(currentStreamUrl, forceReload = true)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun parseCameraList(jsonText: String): List<CameraItem> {
+        val cleaned = jsonText.removePrefix("\uFEFF").trim()
+        if (cleaned.isEmpty()) return emptyList()
+
+        return try {
+            val jsonArray = if (cleaned.startsWith("[")) {
+                JSONArray(cleaned)
+            } else {
+                JSONObject(cleaned).optJSONArray("cameras") ?: return emptyList()
+            }
+
+            val result = mutableListOf<CameraItem>()
+            val seenUrls = mutableSetOf<String>()
+
+            for (i in 0 until jsonArray.length()) {
+                val obj = jsonArray.optJSONObject(i) ?: continue
+                val url = obj.optString("url", "").trim()
+                val isValidUrl = url.startsWith("https://", ignoreCase = true) ||
+                    url.startsWith("http://", ignoreCase = true)
+                if (!isValidUrl || !seenUrls.add(url)) continue
+
+                val rawName = obj.optString("name", "").trim()
+                val name = if (rawName.isNotEmpty()) rawName else "Kamera ${result.size + 1}"
+                result.add(CameraItem(name = name, url = url))
+            }
+
+            result
+        } catch (e: Exception) {
+            Log.w(TAG, "JSON ayrıştırma hatası", e)
+            emptyList()
+        }
+    }
+
+    private fun renderCameraButtons() {
+        cameraButtonsContainer.removeAllViews()
+        cameraButtons.clear()
+
+        cameras.forEachIndexed { index, camera ->
+            val button = MaterialButton(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (index > 0) {
+                        topMargin = dpToPx(8)
+                    }
+                }
+                gravity = Gravity.CENTER
+                isAllCaps = false
+                textSize = 15f
+                cornerRadius = dpToPx(12)
+                insetTop = 0
+                insetBottom = 0
+                minHeight = dpToPx(48)
+                setPadding(dpToPx(16), dpToPx(12), dpToPx(16), dpToPx(12))
+                setOnClickListener {
+                    playStream(camera.url)
+                }
+            }
+            cameraButtonsContainer.addView(button)
+            cameraButtons.add(camera to button)
+        }
+
+        updateCameraButtonStyles()
     }
 
     private fun initializePlayer() {
@@ -276,7 +528,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildHlsMediaSource(url: String): HlsMediaSource {
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 (Linux; Android) YedikuyularCanli/1.0")
+            .setUserAgent("Mozilla/5.0 (Linux; Android) YedikuyularCanli/1.1")
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(15_000)
             .setAllowCrossProtocolRedirects(true)
@@ -333,9 +585,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateCameraButtonStyles() {
-        val isMerkez = currentStreamUrl == URL_MERKEZ
-        applyCameraButtonStyle(btnMerkez, "Kayak Merkezi (Merkez)", isMerkez)
-        applyCameraButtonStyle(btnZirve, "Kayak Merkezi Zirve", !isMerkez)
+        cameraButtons.forEach { (camera, button) ->
+            val isActive = camera.url == currentStreamUrl
+            applyCameraButtonStyle(button, camera.name, isActive)
+        }
     }
 
     private fun applyCameraButtonStyle(button: MaterialButton, title: String, isActive: Boolean) {
@@ -375,7 +628,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun getCameraName(url: String): String =
-        if (url == URL_ZIRVE) "Zirve" else "Kayak Merkezi"
+        cameras.firstOrNull { it.url == url }?.name ?: "Kamera"
 
     private fun formatErrorMessage(error: PlaybackException): String {
         val httpError = findCause(error, HttpDataSource.InvalidResponseCodeException::class.java)
@@ -422,9 +675,21 @@ class MainActivity : AppCompatActivity() {
         const val KEY_STREAM_URL = "key_stream_url"
         const val KEY_FULLSCREEN = "key_fullscreen"
 
-        const val URL_MERKEZ =
-            "https://camstream.kahramanmaras.bel.tr/live/yedikuyular.stream/playlist.m3u8"
-        const val URL_ZIRVE =
-            "https://camstream.kahramanmaras.bel.tr/live/yedikuyularzirve.stream/playlist.m3u8"
+        const val PREFS_NAME = "yedikuyular_prefs"
+        const val KEY_CACHED_JSON = "cached_cameras_json"
+
+        const val CAMERA_LIST_URL =
+            "https://raw.githubusercontent.com/fatih-bey/yedikuyular-canli/main/kameralar.json"
+
+        val DEFAULT_CAMERAS = listOf(
+            CameraItem(
+                name = "Kayak Merkezi (Merkez)",
+                url = "https://camstream.kahramanmaras.bel.tr/live/yedikuyular.stream/playlist.m3u8"
+            ),
+            CameraItem(
+                name = "Kayak Merkezi Zirve",
+                url = "https://camstream.kahramanmaras.bel.tr/live/yedikuyularzirve.stream/playlist.m3u8"
+            )
+        )
     }
 }
