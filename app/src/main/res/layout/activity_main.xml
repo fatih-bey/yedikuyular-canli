@@ -35,17 +35,22 @@
             android:textSize="13sp" />
     </LinearLayout>
 
-    <!-- Video Oynatıcı + Yükleme / Hata Katmanı -->
+    <!-- Video Oynatıcı + Yükleme / Hata / Zoom Katmanı -->
     <FrameLayout
         android:id="@+id/playerContainer"
         android:layout_width="match_parent"
         android:layout_height="230dp"
-        android:background="#000000">
+        android:background="#000000"
+        android:clipChildren="true"
+        android:clipToPadding="true">
 
+        <!-- Zoom ve kaydırmanın butonlarla çakışmadan çalışması için TextureView kullanılır -->
         <androidx.media3.ui.PlayerView
             android:id="@+id/playerView"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
+            android:clipChildren="true"
+            android:clipToPadding="true"
             app:resize_mode="fit"
             app:show_buffering="never"
             app:show_fastforward_button="false"
@@ -53,6 +58,7 @@
             app:show_previous_button="false"
             app:show_rewind_button="false"
             app:show_timeout="3000"
+            app:surface_type="texture_view"
             app:use_controller="true" />
 
         <!-- Bağlantı / Tamponlama Göstergesi -->
@@ -70,6 +76,8 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:background="#CC000000"
+            android:clickable="true"
+            android:focusable="false"
             android:gravity="center"
             android:orientation="vertical"
             android:padding="20dp"
@@ -91,38 +99,91 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
                 android:backgroundTint="#1E88E5"
+                android:focusable="true"
                 android:text="Tekrar Dene"
                 android:textAllCaps="false"
                 android:textColor="#FFFFFF"
                 app:cornerRadius="10dp" />
         </LinearLayout>
 
-        <!-- Tam Ekrandan Çıkış Butonu (Yalnızca tam ekranda görünür) -->
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnExitFullscreen"
-            style="@style/Widget.Material3.Button"
+        <!-- Aktif Zoom Bilgi Rozeti (Yalnızca 1x üzerinde görünür) -->
+        <TextView
+            android:id="@+id/tvZoomHint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|start"
+            android:layout_marginStart="12dp"
+            android:layout_marginTop="12dp"
+            android:background="#B3000000"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingStart="12dp"
+            android:paddingTop="6dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="6dp"
+            android:text="Zoom: 1.5x"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <!-- Tam Ekran Üst Kontrol Çubuğu (Zoom + Çıkış) -->
+        <LinearLayout
+            android:id="@+id/fullscreenTopBar"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_gravity="top|end"
             android:layout_marginTop="12dp"
             android:layout_marginEnd="12dp"
-            android:backgroundTint="#B3000000"
-            android:insetTop="0dp"
-            android:insetBottom="0dp"
-            android:minWidth="0dp"
-            android:minHeight="0dp"
-            android:paddingStart="14dp"
-            android:paddingTop="8dp"
-            android:paddingEnd="14dp"
-            android:paddingBottom="8dp"
-            android:text="Tam Ekrandan Çık"
-            android:textAllCaps="false"
-            android:textColor="#FFFFFF"
-            android:textSize="13sp"
-            android:visibility="gone"
-            app:cornerRadius="20dp"
-            app:strokeColor="#66FFFFFF"
-            app:strokeWidth="1dp" />
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnZoom"
+                style="@style/Widget.Material3.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:backgroundTint="#B3000000"
+                android:focusable="true"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:paddingStart="14dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="8dp"
+                android:text="Zoom: 1x"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="13sp"
+                app:cornerRadius="20dp"
+                app:strokeColor="#88FFFFFF"
+                app:strokeWidth="1dp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnExitFullscreen"
+                style="@style/Widget.Material3.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:backgroundTint="#B3000000"
+                android:focusable="true"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:paddingStart="14dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="8dp"
+                android:text="Tam Ekrandan Çık"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="13sp"
+                app:cornerRadius="20dp"
+                app:strokeColor="#88FFFFFF"
+                app:strokeWidth="1dp" />
+        </LinearLayout>
     </FrameLayout>
 
     <!-- Durum ve Dinamik Kamera Kontrolleri -->
@@ -167,11 +228,35 @@
                     style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
+                    android:layout_marginEnd="4dp"
                     android:layout_weight="1"
+                    android:focusable="true"
+                    android:maxLines="1"
+                    android:paddingStart="6dp"
+                    android:paddingEnd="6dp"
                     android:text="Yenile"
                     android:textAllCaps="false"
                     android:textColor="#E0E0E0"
+                    android:textSize="13sp"
+                    app:cornerRadius="12dp"
+                    app:strokeColor="#424242" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnZoomControls"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1"
+                    android:focusable="true"
+                    android:maxLines="1"
+                    android:paddingStart="6dp"
+                    android:paddingEnd="6dp"
+                    android:text="Zoom: 1x"
+                    android:textAllCaps="false"
+                    android:textColor="#E0E0E0"
+                    android:textSize="13sp"
                     app:cornerRadius="12dp"
                     app:strokeColor="#424242" />
 
@@ -180,11 +265,16 @@
                     style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="6dp"
+                    android:layout_marginStart="4dp"
                     android:layout_weight="1"
+                    android:focusable="true"
+                    android:maxLines="1"
+                    android:paddingStart="6dp"
+                    android:paddingEnd="6dp"
                     android:text="Tam Ekran"
                     android:textAllCaps="false"
                     android:textColor="#E0E0E0"
+                    android:textSize="13sp"
                     app:cornerRadius="12dp"
                     app:strokeColor="#424242" />
             </LinearLayout>

@@ -1,13 +1,20 @@
 package tr.com.fsconnect.yedikuyular
 
+import android.annotation.SuppressLint
+import android.app.UiModeManager
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.util.Log
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -45,6 +52,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import javax.net.ssl.SSLHandshakeException
+import kotlin.math.roundToInt
 
 @OptIn(UnstableApi::class)
 class MainActivity : AppCompatActivity() {
@@ -60,6 +68,14 @@ class MainActivity : AppCompatActivity() {
     private var isFullscreen: Boolean = false
     private var hasPlaybackError: Boolean = false
     private var hasCachedList: Boolean = false
+
+    private var zoomScale: Float = MIN_ZOOM
+    private var panX: Float = 0f
+    private var panY: Float = 0f
+    private var observedVideoSurface: View? = null
+
+    private lateinit var scaleGestureDetector: ScaleGestureDetector
+    private lateinit var gestureDetector: GestureDetector
 
     private val cameraButtons = mutableListOf<Pair<CameraItem, MaterialButton>>()
     private val networkExecutor = Executors.newSingleThreadExecutor()
@@ -83,13 +99,21 @@ class MainActivity : AppCompatActivity() {
     private lateinit var errorOverlay: LinearLayout
     private lateinit var tvError: TextView
     private lateinit var btnRetry: MaterialButton
+    private lateinit var tvZoomHint: TextView
+    private lateinit var fullscreenTopBar: LinearLayout
+    private lateinit var btnZoom: MaterialButton
     private lateinit var btnExitFullscreen: MaterialButton
     private lateinit var controlsSection: ScrollView
     private lateinit var tvStatus: TextView
     private lateinit var cameraButtonsContainer: LinearLayout
     private lateinit var btnRefresh: MaterialButton
+    private lateinit var btnZoomControls: MaterialButton
     private lateinit var btnFullscreen: MaterialButton
     private lateinit var tvListInfo: TextView
+
+    private val surfaceLayoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        updateZoomTransform()
+    }
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -103,6 +127,8 @@ class MainActivity : AppCompatActivity() {
                 Player.STATE_READY -> {
                     showLoading(false)
                     hideError()
+                    attachSurfaceLayoutListener()
+                    updateZoomTransform()
                     val readyText = if (player?.playWhenReady == true) "Canlı" else "Duraklatıldı"
                     tvStatus.text = "$readyText: ${getCameraName(currentStreamUrl)}"
                 }
@@ -144,9 +170,16 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         bindViews()
+        setupZoomBadgeStyle()
         setupInsets()
         setupBackNavigation()
         setupButtons()
+        setupFocusHighlights()
+        setupTouchZoom()
+
+        playerContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            updateZoomTransform()
+        }
 
         loadInitialCameras()
 
@@ -157,11 +190,15 @@ class MainActivity : AppCompatActivity() {
             cameras.first().url
         }
 
+        zoomScale = savedInstanceState?.getFloat(KEY_ZOOM_SCALE, MIN_ZOOM)
+            ?.coerceIn(MIN_ZOOM, MAX_ZOOM) ?: MIN_ZOOM
+
         isFullscreen = savedInstanceState?.getBoolean(KEY_FULLSCREEN)
             ?: (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
 
         renderCameraButtons()
         applyFullscreenUi(isFullscreen)
+        updateZoomUi()
     }
 
     override fun onStart() {
@@ -176,6 +213,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        detachSurfaceLayoutListener()
         networkExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -184,14 +222,47 @@ class MainActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
         outState.putString(KEY_STREAM_URL, currentStreamUrl)
         outState.putBoolean(KEY_FULLSCREEN, isFullscreen)
+        outState.putFloat(KEY_ZOOM_SCALE, zoomScale)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         val isLandscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
-        if (isLandscape != isFullscreen) {
+        if (!isTvDevice() && isLandscape != isFullscreen) {
             applyFullscreenUi(isLandscape)
         }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val canPanWithRemote = isFullscreen &&
+            zoomScale > ZOOM_ACTIVE_THRESHOLD &&
+            errorOverlay.visibility != View.VISIBLE
+
+        if (canPanWithRemote) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        panWithRemote(event.keyCode)
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER -> {
+                    val focused = currentFocus
+                    if (focused !== btnExitFullscreen && focused !== btnZoom && focused !== btnRetry) {
+                        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                            cycleZoomPreset()
+                            btnZoom.requestFocus()
+                        }
+                        return true
+                    }
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun bindViews() {
@@ -203,13 +274,26 @@ class MainActivity : AppCompatActivity() {
         errorOverlay = findViewById(R.id.errorOverlay)
         tvError = findViewById(R.id.tvError)
         btnRetry = findViewById(R.id.btnRetry)
+        tvZoomHint = findViewById(R.id.tvZoomHint)
+        fullscreenTopBar = findViewById(R.id.fullscreenTopBar)
+        btnZoom = findViewById(R.id.btnZoom)
         btnExitFullscreen = findViewById(R.id.btnExitFullscreen)
         controlsSection = findViewById(R.id.controlsSection)
         tvStatus = findViewById(R.id.tvStatus)
         cameraButtonsContainer = findViewById(R.id.cameraButtonsContainer)
         btnRefresh = findViewById(R.id.btnRefresh)
+        btnZoomControls = findViewById(R.id.btnZoomControls)
         btnFullscreen = findViewById(R.id.btnFullscreen)
         tvListInfo = findViewById(R.id.tvListInfo)
+    }
+
+    private fun setupZoomBadgeStyle() {
+        tvZoomHint.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpToPx(16).toFloat()
+            setColor(Color.parseColor("#B3000000"))
+            setStroke(dpToPx(1), Color.parseColor("#55FFFFFF"))
+        }
     }
 
     private fun setupInsets() {
@@ -230,10 +314,17 @@ class MainActivity : AppCompatActivity() {
     private fun updateRootPadding() {
         if (isFullscreen) {
             rootLayout.setPadding(0, 0, 0, 0)
-            val exitLp = btnExitFullscreen.layoutParams as FrameLayout.LayoutParams
-            exitLp.topMargin = maxOf(dpToPx(12), insetTop)
-            exitLp.marginEnd = maxOf(dpToPx(12), insetRight)
-            btnExitFullscreen.layoutParams = exitLp
+            val safeMargin = dpToPx(if (isTvDevice()) 24 else 12)
+
+            val topBarLp = fullscreenTopBar.layoutParams as FrameLayout.LayoutParams
+            topBarLp.topMargin = maxOf(safeMargin, insetTop)
+            topBarLp.marginEnd = maxOf(safeMargin, insetRight)
+            fullscreenTopBar.layoutParams = topBarLp
+
+            val hintLp = tvZoomHint.layoutParams as FrameLayout.LayoutParams
+            hintLp.topMargin = maxOf(safeMargin, insetTop)
+            hintLp.marginStart = maxOf(safeMargin, insetLeft)
+            tvZoomHint.layoutParams = hintLp
         } else {
             val pad = dpToPx(16)
             rootLayout.setPadding(
@@ -242,17 +333,24 @@ class MainActivity : AppCompatActivity() {
                 insetRight + pad,
                 insetBottom + pad
             )
+
+            val hintLp = tvZoomHint.layoutParams as FrameLayout.LayoutParams
+            hintLp.topMargin = dpToPx(10)
+            hintLp.marginStart = dpToPx(10)
+            tvZoomHint.layoutParams = hintLp
         }
     }
 
     private fun setupBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (isFullscreen) {
-                    exitFullscreen()
-                } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
+                when {
+                    zoomScale > ZOOM_ACTIVE_THRESHOLD -> resetZoom()
+                    isFullscreen -> exitFullscreen()
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
                 }
             }
         })
@@ -265,8 +363,310 @@ class MainActivity : AppCompatActivity() {
         btnRetry.setOnClickListener {
             refreshListAndStream()
         }
+        btnZoom.setOnClickListener {
+            cycleZoomPreset()
+        }
+        btnZoomControls.setOnClickListener {
+            cycleZoomPreset()
+        }
         btnFullscreen.setOnClickListener { enterFullscreen() }
         btnExitFullscreen.setOnClickListener { exitFullscreen() }
+    }
+
+    private fun setupFocusHighlights() {
+        val standardControls = listOf(btnRefresh, btnZoomControls, btnFullscreen)
+        standardControls.forEach { button ->
+            button.setOnFocusChangeListener { _, _ ->
+                updateActionControlStyles()
+            }
+        }
+        btnZoom.setOnFocusChangeListener { _, _ ->
+            updateFullscreenButtonStyles()
+        }
+        btnExitFullscreen.setOnFocusChangeListener { _, _ ->
+            updateFullscreenButtonStyles()
+        }
+        btnRetry.setOnFocusChangeListener { _, hasFocus ->
+            btnRetry.strokeColor = ColorStateList.valueOf(
+                if (hasFocus) Color.WHITE else Color.TRANSPARENT
+            )
+            btnRetry.strokeWidth = if (hasFocus) dpToPx(focusStrokeDp()) else 0
+        }
+        updateActionControlStyles()
+        updateFullscreenButtonStyles()
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupTouchZoom() {
+        scaleGestureDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val prevScale = zoomScale
+                    val newScale = (zoomScale * detector.scaleFactor).coerceIn(MIN_ZOOM, MAX_ZOOM)
+                    if (prevScale > 0f && newScale != prevScale) {
+                        val ratio = newScale / prevScale
+                        zoomScale = newScale
+                        if (zoomScale <= ZOOM_ACTIVE_THRESHOLD) {
+                            zoomScale = MIN_ZOOM
+                            panX = 0f
+                            panY = 0f
+                        } else {
+                            panX *= ratio
+                            panY *= ratio
+                        }
+                        updateZoomTransform()
+                        updateZoomUi()
+                    }
+                    return true
+                }
+            }
+        )
+
+        gestureDetector = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean = true
+
+                override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                    if (playerView.isControllerFullyVisible) {
+                        playerView.hideController()
+                    } else {
+                        playerView.showController()
+                    }
+                    return true
+                }
+
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    if (zoomScale > 1.05f) {
+                        resetZoom()
+                    } else {
+                        setZoomLevel(2.0f)
+                    }
+                    return true
+                }
+
+                override fun onScroll(
+                    e1: MotionEvent?,
+                    e2: MotionEvent,
+                    distanceX: Float,
+                    distanceY: Float
+                ): Boolean {
+                    if (zoomScale > ZOOM_ACTIVE_THRESHOLD && !scaleGestureDetector.isInProgress) {
+                        panX -= distanceX
+                        panY -= distanceY
+                        updateZoomTransform()
+                        return true
+                    }
+                    return false
+                }
+            }
+        )
+
+        playerView.setOnTouchListener { view, event ->
+            if (isTvDevice()) {
+                return@setOnTouchListener false
+            }
+
+            scaleGestureDetector.onTouchEvent(event)
+            if (!scaleGestureDetector.isInProgress) {
+                gestureDetector.onTouchEvent(event)
+            }
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN,
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (zoomScale > ZOOM_ACTIVE_THRESHOLD || event.pointerCount > 1) {
+                        view.parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                }
+                MotionEvent.ACTION_UP,
+                MotionEvent.ACTION_CANCEL -> {
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
+                }
+            }
+            true
+        }
+    }
+
+    private fun cycleZoomPreset() {
+        val nextPreset = ZOOM_PRESETS.firstOrNull { it > zoomScale + 0.05f } ?: MIN_ZOOM
+        setZoomLevel(nextPreset)
+    }
+
+    private fun resetZoom() {
+        setZoomLevel(MIN_ZOOM)
+    }
+
+    private fun setZoomLevel(targetScale: Float) {
+        val clamped = targetScale.coerceIn(MIN_ZOOM, MAX_ZOOM)
+        val prevScale = zoomScale
+        zoomScale = if (clamped <= ZOOM_ACTIVE_THRESHOLD) MIN_ZOOM else clamped
+
+        if (zoomScale <= ZOOM_ACTIVE_THRESHOLD) {
+            panX = 0f
+            panY = 0f
+        } else if (prevScale > 0f) {
+            val ratio = zoomScale / prevScale
+            panX *= ratio
+            panY *= ratio
+        }
+
+        updateZoomTransform()
+        updateZoomUi()
+
+        if (isFullscreen && zoomScale > ZOOM_ACTIVE_THRESHOLD && errorOverlay.visibility != View.VISIBLE) {
+            btnZoom.requestFocus()
+        }
+    }
+
+    private fun panWithRemote(keyCode: Int) {
+        val stepX = maxOf(dpToPx(36).toFloat(), playerContainer.width * 0.10f)
+        val stepY = maxOf(dpToPx(36).toFloat(), playerContainer.height * 0.10f)
+        when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_RIGHT -> panX -= stepX
+            KeyEvent.KEYCODE_DPAD_LEFT -> panX += stepX
+            KeyEvent.KEYCODE_DPAD_DOWN -> panY -= stepY
+            KeyEvent.KEYCODE_DPAD_UP -> panY += stepY
+        }
+        updateZoomTransform()
+    }
+
+    private fun attachSurfaceLayoutListener() {
+        val surface = playerView.videoSurfaceView ?: return
+        if (observedVideoSurface !== surface) {
+            detachSurfaceLayoutListener()
+            observedVideoSurface = surface
+            surface.addOnLayoutChangeListener(surfaceLayoutListener)
+        }
+        configureClippingForZoom(surface)
+    }
+
+    private fun detachSurfaceLayoutListener() {
+        observedVideoSurface?.removeOnLayoutChangeListener(surfaceLayoutListener)
+        observedVideoSurface = null
+    }
+
+    private fun configureClippingForZoom(surface: View) {
+        var parent = surface.parent as? ViewGroup
+        while (parent != null && parent !== rootLayout) {
+            val shouldClip = (parent === playerContainer || parent === playerView)
+            parent.clipChildren = shouldClip
+            parent.clipToPadding = shouldClip
+            parent = parent.parent as? ViewGroup
+        }
+    }
+
+    private fun updateZoomTransform() {
+        val surface = playerView.videoSurfaceView ?: return
+        configureClippingForZoom(surface)
+
+        val surfaceW = surface.width
+        val surfaceH = surface.height
+        val containerW = playerContainer.width
+        val containerH = playerContainer.height
+
+        if (surfaceW <= 0 || surfaceH <= 0 || containerW <= 0 || containerH <= 0) {
+            return
+        }
+
+        val maxTx = maxOf(0f, (surfaceW * zoomScale - containerW) / 2f)
+        val maxTy = maxOf(0f, (surfaceH * zoomScale - containerH) / 2f)
+
+        panX = panX.coerceIn(-maxTx, maxTx)
+        panY = panY.coerceIn(-maxTy, maxTy)
+
+        surface.pivotX = surfaceW / 2f
+        surface.pivotY = surfaceH / 2f
+        surface.scaleX = zoomScale
+        surface.scaleY = zoomScale
+        surface.translationX = panX
+        surface.translationY = panY
+    }
+
+    private fun updateZoomUi() {
+        val label = "Zoom: ${formatZoomLabel(zoomScale)}"
+        btnZoom.text = label
+        btnZoomControls.text = label
+
+        if (zoomScale > ZOOM_ACTIVE_THRESHOLD) {
+            val zoomText = formatZoomLabel(zoomScale)
+            tvZoomHint.text = if (isTvDevice()) {
+                "Zoom $zoomText • Oklar: Gezin • OK: Değiştir • Geri: 1x"
+            } else {
+                "Zoom $zoomText • Kaydır • Çift dokun: 1x"
+            }
+            tvZoomHint.visibility = View.VISIBLE
+        } else {
+            tvZoomHint.visibility = View.GONE
+        }
+
+        updateActionControlStyles()
+        updateFullscreenButtonStyles()
+    }
+
+    private fun formatZoomLabel(scale: Float): String {
+        val tenths = (scale * 10f).roundToInt()
+        return if (tenths % 10 == 0) {
+            "${tenths / 10}x"
+        } else {
+            "${tenths / 10}.${tenths % 10}x"
+        }
+    }
+
+    private fun updateActionControlStyles() {
+        val strokeWidthFocus = dpToPx(focusStrokeDp())
+        val isZoomActive = zoomScale > ZOOM_ACTIVE_THRESHOLD
+
+        listOf(btnRefresh, btnZoomControls, btnFullscreen).forEach { button ->
+            val focused = button.isFocused
+            val activeZoomBtn = (button === btnZoomControls && isZoomActive)
+            button.backgroundTintList = ColorStateList.valueOf(
+                when {
+                    activeZoomBtn -> Color.parseColor("#1E88E5")
+                    focused -> Color.parseColor("#2E2E2E")
+                    else -> Color.TRANSPARENT
+                }
+            )
+            button.setTextColor(
+                if (activeZoomBtn || focused) Color.WHITE else Color.parseColor("#E0E0E0")
+            )
+            button.strokeColor = ColorStateList.valueOf(
+                if (focused) Color.WHITE else if (activeZoomBtn) Color.parseColor("#64B5F6") else Color.parseColor("#424242")
+            )
+            button.strokeWidth = if (focused) strokeWidthFocus else dpToPx(1)
+        }
+    }
+
+    private fun updateFullscreenButtonStyles() {
+        val strokeWidthFocus = dpToPx(focusStrokeDp())
+        val isZoomActive = zoomScale > ZOOM_ACTIVE_THRESHOLD
+
+        val zoomFocused = btnZoom.isFocused
+        btnZoom.backgroundTintList = ColorStateList.valueOf(
+            when {
+                isZoomActive -> Color.parseColor("#CC1E88E5")
+                zoomFocused -> Color.parseColor("#CC333333")
+                else -> Color.parseColor("#B3000000")
+            }
+        )
+        btnZoom.strokeColor = ColorStateList.valueOf(
+            when {
+                zoomFocused -> Color.WHITE
+                isZoomActive -> Color.parseColor("#90CAF9")
+                else -> Color.parseColor("#88FFFFFF")
+            }
+        )
+        btnZoom.strokeWidth = if (zoomFocused) strokeWidthFocus else dpToPx(1)
+
+        val exitFocused = btnExitFullscreen.isFocused
+        btnExitFullscreen.backgroundTintList = ColorStateList.valueOf(
+            if (exitFocused) Color.parseColor("#CC333333") else Color.parseColor("#B3000000")
+        )
+        btnExitFullscreen.strokeColor = ColorStateList.valueOf(
+            if (exitFocused) Color.WHITE else Color.parseColor("#88FFFFFF")
+        )
+        btnExitFullscreen.strokeWidth = if (exitFocused) strokeWidthFocus else dpToPx(1)
     }
 
     private fun refreshListAndStream() {
@@ -340,7 +740,7 @@ class MainActivity : AppCompatActivity() {
                     setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
                     setRequestProperty("Pragma", "no-cache")
                     setRequestProperty("Accept", "application/json")
-                    setRequestProperty("User-Agent", "YedikuyularCanli/1.1")
+                    setRequestProperty("User-Agent", "YedikuyularCanli/1.2")
                 }
 
                 try {
@@ -460,6 +860,7 @@ class MainActivity : AppCompatActivity() {
                         topMargin = dpToPx(8)
                     }
                 }
+                isFocusable = true
                 gravity = Gravity.CENTER
                 isAllCaps = false
                 textSize = 15f
@@ -470,6 +871,9 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dpToPx(16), dpToPx(12), dpToPx(16), dpToPx(12))
                 setOnClickListener {
                     playStream(camera.url)
+                }
+                setOnFocusChangeListener { _, _ ->
+                    updateCameraButtonStyles()
                 }
             }
             cameraButtonsContainer.addView(button)
@@ -487,11 +891,13 @@ class MainActivity : AppCompatActivity() {
         }
         player = exoPlayer
         playerView.player = exoPlayer
+        attachSurfaceLayoutListener()
 
         playStream(currentStreamUrl, forceReload = true)
     }
 
     private fun releasePlayer() {
+        detachSurfaceLayoutListener()
         player?.let {
             it.removeListener(playerListener)
             it.release()
@@ -505,6 +911,10 @@ class MainActivity : AppCompatActivity() {
         val isSameStream = url == currentStreamUrl
         currentStreamUrl = url
         updateCameraButtonStyles()
+
+        if (!isSameStream) {
+            resetZoom()
+        }
 
         val exoPlayer = player ?: run {
             initializePlayer()
@@ -528,7 +938,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildHlsMediaSource(url: String): HlsMediaSource {
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 (Linux; Android) YedikuyularCanli/1.1")
+            .setUserAgent("Mozilla/5.0 (Linux; Android) YedikuyularCanli/1.2")
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(15_000)
             .setAllowCrossProtocolRedirects(true)
@@ -543,12 +953,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun enterFullscreen() {
         applyFullscreenUi(true)
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        if (!isTvDevice()) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
     }
 
     private fun exitFullscreen() {
         applyFullscreenUi(false)
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        if (!isTvDevice()) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
     }
 
     private fun applyFullscreenUi(fullscreen: Boolean) {
@@ -561,48 +975,70 @@ class MainActivity : AppCompatActivity() {
         if (fullscreen) {
             headerSection.visibility = View.GONE
             controlsSection.visibility = View.GONE
-            btnExitFullscreen.visibility = View.VISIBLE
+            fullscreenTopBar.visibility = View.VISIBLE
 
             params.height = ViewGroup.LayoutParams.MATCH_PARENT
             params.weight = 1f
             playerContainer.layoutParams = params
 
             controller.hide(WindowInsetsCompat.Type.systemBars())
+            btnZoom.post {
+                if (isFullscreen && errorOverlay.visibility != View.VISIBLE) {
+                    btnZoom.requestFocus()
+                }
+            }
         } else {
             headerSection.visibility = View.VISIBLE
             controlsSection.visibility = View.VISIBLE
-            btnExitFullscreen.visibility = View.GONE
+            fullscreenTopBar.visibility = View.GONE
 
             params.height = dpToPx(230)
             params.weight = 0f
             playerContainer.layoutParams = params
 
             controller.show(WindowInsetsCompat.Type.systemBars())
+            if (isTvDevice()) {
+                val target = cameraButtons.firstOrNull { it.first.url == currentStreamUrl }?.second ?: btnFullscreen
+                target.post { if (!isFullscreen) target.requestFocus() }
+            }
         }
 
         updateRootPadding()
         ViewCompat.requestApplyInsets(rootLayout)
+        playerContainer.post { updateZoomTransform() }
     }
 
     private fun updateCameraButtonStyles() {
         cameraButtons.forEach { (camera, button) ->
             val isActive = camera.url == currentStreamUrl
-            applyCameraButtonStyle(button, camera.name, isActive)
+            applyCameraButtonStyle(button, camera.name, isActive, button.isFocused)
         }
     }
 
-    private fun applyCameraButtonStyle(button: MaterialButton, title: String, isActive: Boolean) {
+    private fun applyCameraButtonStyle(
+        button: MaterialButton,
+        title: String,
+        isActive: Boolean,
+        isFocused: Boolean
+    ) {
         if (isActive) {
             button.text = "● $title"
             button.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#1E88E5"))
             button.setTextColor(Color.WHITE)
-            button.strokeWidth = 0
+            button.strokeColor = ColorStateList.valueOf(
+                if (isFocused) Color.WHITE else Color.TRANSPARENT
+            )
+            button.strokeWidth = if (isFocused) dpToPx(focusStrokeDp()) else 0
         } else {
             button.text = title
-            button.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#242424"))
-            button.setTextColor(Color.parseColor("#E0E0E0"))
-            button.strokeColor = ColorStateList.valueOf(Color.parseColor("#424242"))
-            button.strokeWidth = dpToPx(1)
+            button.backgroundTintList = ColorStateList.valueOf(
+                if (isFocused) Color.parseColor("#333333") else Color.parseColor("#242424")
+            )
+            button.setTextColor(if (isFocused) Color.WHITE else Color.parseColor("#E0E0E0"))
+            button.strokeColor = ColorStateList.valueOf(
+                if (isFocused) Color.WHITE else Color.parseColor("#424242")
+            )
+            button.strokeWidth = if (isFocused) dpToPx(focusStrokeDp()) else dpToPx(1)
         }
     }
 
@@ -621,10 +1057,25 @@ class MainActivity : AppCompatActivity() {
         tvError.text = message
         errorOverlay.visibility = View.VISIBLE
         tvStatus.text = "Bağlantı hatası: ${getCameraName(currentStreamUrl)}"
+        if (isTvDevice() || isFullscreen) {
+            btnRetry.post {
+                if (errorOverlay.visibility == View.VISIBLE) {
+                    btnRetry.requestFocus()
+                }
+            }
+        }
     }
 
     private fun hideError() {
+        val wasVisible = errorOverlay.visibility == View.VISIBLE
         errorOverlay.visibility = View.GONE
+        if (wasVisible && isFullscreen) {
+            btnZoom.post {
+                if (isFullscreen && errorOverlay.visibility != View.VISIBLE) {
+                    btnZoom.requestFocus()
+                }
+            }
+        }
     }
 
     private fun getCameraName(url: String): String =
@@ -667,6 +1118,13 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
+    private fun isTvDevice(): Boolean {
+        val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        return uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+    }
+
+    private fun focusStrokeDp(): Int = if (isTvDevice()) 3 else 2
+
     private fun dpToPx(dp: Int): Int =
         (dp * resources.displayMetrics.density).toInt()
 
@@ -674,6 +1132,12 @@ class MainActivity : AppCompatActivity() {
         const val TAG = "YedikuyularCam"
         const val KEY_STREAM_URL = "key_stream_url"
         const val KEY_FULLSCREEN = "key_fullscreen"
+        const val KEY_ZOOM_SCALE = "key_zoom_scale"
+
+        const val MIN_ZOOM = 1.0f
+        const val MAX_ZOOM = 4.0f
+        const val ZOOM_ACTIVE_THRESHOLD = 1.01f
+        val ZOOM_PRESETS = floatArrayOf(1.0f, 1.5f, 2.0f, 3.0f)
 
         const val PREFS_NAME = "yedikuyular_prefs"
         const val KEY_CACHED_JSON = "cached_cameras_json"
