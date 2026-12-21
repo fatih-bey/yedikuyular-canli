@@ -1,0 +1,21 @@
+# Keystore ve gizli imza dosyalari (ASLA GitHub'a yuklemeyin)
+*.jks
+*.keystore
+*.b64
+*.b64.txt
+keystore.properties
+
+# Gradle ve derleme ciktilari
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+
+# IDE ve sistem dosyalari
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+*.zip

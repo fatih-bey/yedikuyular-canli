@@ -29,7 +29,7 @@ jobs:
 
       - name: Android SDK lisanslarini kontrol et
         run: |
-          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           if [ -n "$SDK_ROOT" ] && [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           fi
@@ -39,12 +39,71 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Debug APK derle
-        run: gradle assembleDebug --stacktrace --no-daemon
+      - name: Keystore dosyasini hazirla ve dogrula
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var_name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!var_name:-}" ]; then
+              echo "::error::GitHub Secret eksik: $var_name (Settings -> Secrets and variables -> Actions)."
+              exit 1
+            fi
+          done
 
-      - name: APK dosyasini artifact olarak yukle
+          KEYSTORE_FILE="${RUNNER_TEMP}/yedikuyular-release.jks"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "::error::Cozumlenen keystore dosyasi bos. KEYSTORE_BASE64 degerini kontrol edin."
+            exit 1
+          fi
+
+          keytool -list -keystore "$KEYSTORE_FILE" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" > /dev/null
+          echo "Keystore dogrulandi (alias: $KEY_ALIAS)"
+
+      - name: Imzali Release APK derle
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/yedikuyular-release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle assembleRelease --stacktrace --no-daemon
+
+      - name: APK imzasini dogrula
+        run: |
+          set -euo pipefail
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "::error::Imzali APK bulunamadi: $APK_PATH"
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT/build-tools" ]; then
+            echo "::error::Android SDK build-tools bulunamadi."
+            exit 1
+          fi
+
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner bulunamadi, imza dogrulanamadi."
+            exit 1
+          fi
+
+          "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
+
+      - name: Imzali APK dosyasini artifact olarak yukle
         uses: actions/upload-artifact@v4
         with:
-          name: YedikuyularCanli-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: YedikuyularCanli-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
+
+      - name: Gecici keystore dosyasini temizle
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/yedikuyular-release.jks"
