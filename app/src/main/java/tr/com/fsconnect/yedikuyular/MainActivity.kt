@@ -2,6 +2,8 @@ package tr.com.fsconnect.yedikuyular
 
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.View
 import android.view.WindowManager
@@ -20,6 +22,9 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.ui.PlayerView
 import com.google.android.material.button.MaterialButton
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
 
 @UnstableApi
 class MainActivity : AppCompatActivity() {
@@ -45,9 +50,14 @@ class MainActivity : AppCompatActivity() {
     private var useSoftwareDecoder: Boolean = false
     private var softwareFallbackAttempted: Boolean = false
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val networkExecutor = Executors.newSingleThreadExecutor()
+
     companion object {
         private const val TAG = "YedikuyularCam"
-        private const val MERKEZ_URL = "https://camstream.kahramanmaras.bel.tr/live/yedikuyular.stream/playlist.m3u8"
+        private const val MERKEZ_URL = "https://fsconnect.com.tr/hls/yedikuyular/playlist.m3u8"
+        private const val MERKEZ_START_URL = "https://kumanda.fsconnect.com.tr/yedikuyular/baslat"
+        private const val KUMANDA_TOKEN = "BURAYA_KUMANDA_TOKEN_YAZ"
         private const val ZIRVE_URL = "https://camstream.kahramanmaras.bel.tr/live/yedikuyularzirve.stream/playlist.m3u8"
     }
 
@@ -77,17 +87,17 @@ class MainActivity : AppCompatActivity() {
         btnRetry.setOnClickListener {
             useSoftwareDecoder = false
             softwareFallbackAttempted = false
-            initializePlayer(currentUrl)
+            startStream(currentUrl)
         }
 
         btnRefresh.setOnClickListener {
             useSoftwareDecoder = false
             softwareFallbackAttempted = false
-            initializePlayer(currentUrl)
+            startStream(currentUrl)
         }
 
         tvListInfo.text = "2 kamera hazır (Merkez / Zirve)"
-        initializePlayer(currentUrl)
+        startStream(currentUrl)
     }
 
     private fun buildCameraButtons() {
@@ -118,7 +128,48 @@ class MainActivity : AppCompatActivity() {
         useSoftwareDecoder = false
         softwareFallbackAttempted = false
         tvStatus.text = "$name yükleniyor..."
-        initializePlayer(url)
+        startStream(url)
+    }
+
+    private fun startStream(url: String) {
+        if (url == MERKEZ_URL) {
+            releasePlayer()
+            errorOverlay.visibility = View.GONE
+            loadingIndicator.visibility = View.VISIBLE
+            tvStatus.text = "Merkez yayın sunucusu uyandırılıyor..."
+
+            networkExecutor.execute {
+                var ok = false
+                try {
+                    val conn = (URL(MERKEZ_START_URL).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 5000
+                        readTimeout = 5000
+                        setRequestProperty("X-Kumanda-Token", KUMANDA_TOKEN)
+                    }
+                    val code = conn.responseCode
+                    ok = code in 200..299
+                    Log.i(TAG, "Merkez HLS tetikleme yanıtı: HTTP $code")
+                    conn.disconnect()
+                } catch (e: Exception) {
+                    Log.e(TAG, "Merkez HLS tetikleme hatası", e)
+                }
+
+                // FFmpeg'in ilk .ts segmentini üretmesi için 5 saniye bekle
+                Thread.sleep(5000)
+
+                mainHandler.post {
+                    if (currentUrl == MERKEZ_URL && !isFinishing && !isDestroyed) {
+                        if (!ok) {
+                            tvStatus.text = "Sunucu yanıt vermedi, yine de deneniyor..."
+                        }
+                        initializePlayer(url)
+                    }
+                }
+            }
+        } else {
+            initializePlayer(url)
+        }
     }
 
     private fun initializePlayer(url: String) {
@@ -222,6 +273,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        networkExecutor.shutdownNow()
         releasePlayer()
     }
 }
