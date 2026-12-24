@@ -67,7 +67,6 @@ class MainActivity : AppCompatActivity() {
         "Zoom: Doldur" to -1.0f // RESIZE_MODE_ZOOM
     )
 
-    // Tam ekrandan çıkarken eski parent/layout bilgilerini geri yüklemek için
     private var savedPlayerParent: ViewGroup? = null
     private var savedPlayerIndex: Int = -1
     private var savedPlayerParams: ViewGroup.LayoutParams? = null
@@ -75,6 +74,17 @@ class MainActivity : AppCompatActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val networkExecutor = Executors.newSingleThreadExecutor()
+    private var isKeepAliveActive: Boolean = false
+
+    private val keepAliveRunnable = object : Runnable {
+        override fun run() {
+            if (!isKeepAliveActive || currentUrl != MERKEZ_URL || isFinishing || isDestroyed) {
+                return
+            }
+            sendMerkezKeepAlivePing()
+            mainHandler.postDelayed(this, KEEP_ALIVE_INTERVAL_MS)
+        }
+    }
 
     companion object {
         private const val TAG = "YedikuyularCam"
@@ -82,6 +92,7 @@ class MainActivity : AppCompatActivity() {
         private const val MERKEZ_START_URL = "https://kumanda.fsconnect.com.tr/yedikuyular/baslat"
         private const val KUMANDA_TOKEN = "b10e0502ab92172d6c6f85256c320c5174d0e7a7195e8101"
         private const val ZIRVE_URL = "https://camstream.kahramanmaras.bel.tr/live/yedikuyularzirve.stream/playlist.m3u8"
+        private const val KEEP_ALIVE_INTERVAL_MS = 60_000L
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -111,6 +122,36 @@ class MainActivity : AppCompatActivity() {
 
         tvListInfo.text = "2 kamera hazır (Merkez / Zirve)"
         startStream(currentUrl)
+    }
+
+    private fun startKeepAlive() {
+        stopKeepAlive()
+        isKeepAliveActive = true
+        mainHandler.postDelayed(keepAliveRunnable, KEEP_ALIVE_INTERVAL_MS)
+        Log.i(TAG, "Merkez keep-alive ping başlatıldı (60 sn aralıkla).")
+    }
+
+    private fun stopKeepAlive() {
+        isKeepAliveActive = false
+        mainHandler.removeCallbacks(keepAliveRunnable)
+    }
+
+    private fun sendMerkezKeepAlivePing() {
+        networkExecutor.execute {
+            try {
+                val conn = (URL(MERKEZ_START_URL).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                    setRequestProperty("X-Kumanda-Token", KUMANDA_TOKEN)
+                }
+                val code = conn.responseCode
+                Log.i(TAG, "Merkez keep-alive ping yanıtı: HTTP $code")
+                conn.disconnect()
+            } catch (e: Exception) {
+                Log.e(TAG, "Merkez keep-alive ping hatası", e)
+            }
+        }
     }
 
     private fun setupControls() {
@@ -183,7 +224,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Eğer playerView bir alt container içindeyse onu en üste alıp tam ekran yap
         val currentParent = playerView.parent as? ViewGroup
         if (currentParent != null && currentParent !== root) {
             savedPlayerParent = currentParent
@@ -349,6 +389,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startStream(url: String) {
         if (url == MERKEZ_URL) {
+            stopKeepAlive()
             releasePlayer()
             errorOverlay.visibility = View.GONE
             loadingIndicator.visibility = View.VISIBLE
@@ -380,10 +421,12 @@ class MainActivity : AppCompatActivity() {
                             tvStatus.text = "Sunucu yanıt vermedi, yine de deneniyor..."
                         }
                         initializePlayer(url)
+                        startKeepAlive()
                     }
                 }
             }
         } else {
+            stopKeepAlive()
             initializePlayer(url)
         }
     }
@@ -485,11 +528,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        stopKeepAlive()
         releasePlayer()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        stopKeepAlive()
         mainHandler.removeCallbacks(hideZoomHintRunnable)
         networkExecutor.shutdownNow()
         releasePlayer()
