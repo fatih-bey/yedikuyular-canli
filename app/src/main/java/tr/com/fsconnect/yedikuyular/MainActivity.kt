@@ -5,7 +5,7 @@ import android.os.Bundle
 import android.util.Log
 import android.view.View
 import android.view.WindowManager
-import android.widget.Button
+import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
@@ -19,16 +19,26 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.ui.PlayerView
+import com.google.android.material.button.MaterialButton
 
 @UnstableApi
 class MainActivity : AppCompatActivity() {
 
     private lateinit var playerView: PlayerView
-    private lateinit var progressBar: ProgressBar
-    private lateinit var statusText: TextView
-    private lateinit var btnMerkez: Button
-    private lateinit var btnZirve: Button
-    private lateinit var btnYenile: Button
+    private lateinit var loadingIndicator: ProgressBar
+    private lateinit var errorOverlay: LinearLayout
+    private lateinit var tvError: TextView
+    private lateinit var btnRetry: MaterialButton
+    private lateinit var tvStatus: TextView
+    private lateinit var tvListInfo: TextView
+    private lateinit var cameraButtonsContainer: LinearLayout
+    private lateinit var btnRefresh: MaterialButton
+    private lateinit var btnZoomControls: MaterialButton
+    private lateinit var btnFullscreen: MaterialButton
+    private lateinit var fullscreenTopBar: LinearLayout
+    private lateinit var btnZoom: MaterialButton
+    private lateinit var btnExitFullscreen: MaterialButton
+    private lateinit var tvZoomHint: TextView
 
     private var player: ExoPlayer? = null
     private var currentUrl: String = MERKEZ_URL
@@ -46,35 +56,75 @@ class MainActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
 
-        playerView = findViewById(R.id.player_view)
-        progressBar = findViewById(R.id.progress_bar)
-        statusText = findViewById(R.id.status_text)
-        btnMerkez = findViewById(R.id.btn_merkez)
-        btnZirve = findViewById(R.id.btn_zirve)
-        btnYenile = findViewById(R.id.btn_yenile)
+        playerView = findViewById(R.id.playerView)
+        loadingIndicator = findViewById(R.id.loadingIndicator)
+        errorOverlay = findViewById(R.id.errorOverlay)
+        tvError = findViewById(R.id.tvError)
+        btnRetry = findViewById(R.id.btnRetry)
+        tvStatus = findViewById(R.id.tvStatus)
+        tvListInfo = findViewById(R.id.tvListInfo)
+        cameraButtonsContainer = findViewById(R.id.cameraButtonsContainer)
+        btnRefresh = findViewById(R.id.btnRefresh)
+        btnZoomControls = findViewById(R.id.btnZoomControls)
+        btnFullscreen = findViewById(R.id.btnFullscreen)
+        fullscreenTopBar = findViewById(R.id.fullscreenTopBar)
+        btnZoom = findViewById(R.id.btnZoom)
+        btnExitFullscreen = findViewById(R.id.btnExitFullscreen)
+        tvZoomHint = findViewById(R.id.tvZoomHint)
 
-        btnMerkez.setOnClickListener { switchCamera(MERKEZ_URL, "Merkez") }
-        btnZirve.setOnClickListener { switchCamera(ZIRVE_URL, "Zirve") }
-        btnYenile.setOnClickListener {
+        buildCameraButtons()
+
+        btnRetry.setOnClickListener {
             useSoftwareDecoder = false
             softwareFallbackAttempted = false
             initializePlayer(currentUrl)
         }
 
+        btnRefresh.setOnClickListener {
+            useSoftwareDecoder = false
+            softwareFallbackAttempted = false
+            initializePlayer(currentUrl)
+        }
+
+        tvListInfo.text = "2 kamera hazır (Merkez / Zirve)"
         initializePlayer(currentUrl)
+    }
+
+    private fun buildCameraButtons() {
+        cameraButtonsContainer.removeAllViews()
+        val cameras = listOf(
+            "Merkez" to MERKEZ_URL,
+            "Zirve" to ZIRVE_URL
+        )
+
+        cameras.forEach { (name, url) ->
+            val button = MaterialButton(this).apply {
+                text = name
+                isAllCaps = false
+                setOnClickListener { switchCamera(url, name) }
+            }
+            val params = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = (8 * resources.displayMetrics.density).toInt()
+            }
+            cameraButtonsContainer.addView(button, params)
+        }
     }
 
     private fun switchCamera(url: String, name: String) {
         currentUrl = url
         useSoftwareDecoder = false
         softwareFallbackAttempted = false
-        statusText.text = "$name yükleniyor..."
+        tvStatus.text = "$name yükleniyor..."
         initializePlayer(url)
     }
 
     private fun initializePlayer(url: String) {
         releasePlayer()
-        progressBar.visibility = View.VISIBLE
+        errorOverlay.visibility = View.GONE
+        loadingIndicator.visibility = View.VISIBLE
 
         val renderersFactory = DefaultRenderersFactory(this)
             .setEnableDecoderFallback(true)
@@ -115,28 +165,30 @@ class MainActivity : AppCompatActivity() {
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     when (playbackState) {
                         Player.STATE_BUFFERING -> {
-                            progressBar.visibility = View.VISIBLE
+                            loadingIndicator.visibility = View.VISIBLE
+                            errorOverlay.visibility = View.GONE
                         }
                         Player.STATE_READY -> {
-                            progressBar.visibility = View.GONE
+                            loadingIndicator.visibility = View.GONE
+                            errorOverlay.visibility = View.GONE
                             val modeLabel = if (useSoftwareDecoder) "Yazılım (SW)" else "Donanım (HW)"
-                            statusText.text = "Yayın aktif ($modeLabel)"
+                            tvStatus.text = "Yayın aktif ($modeLabel)"
                         }
                         Player.STATE_ENDED, Player.STATE_IDLE -> {
-                            progressBar.visibility = View.GONE
+                            loadingIndicator.visibility = View.GONE
                         }
                     }
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
                     Log.e(TAG, "Yayın hatası ($url), softwareMode=$useSoftwareDecoder", error)
-                    progressBar.visibility = View.GONE
+                    loadingIndicator.visibility = View.GONE
 
                     if (!useSoftwareDecoder && !softwareFallbackAttempted) {
                         softwareFallbackAttempted = true
                         useSoftwareDecoder = true
                         Log.w(TAG, "Donanım çözücü başarısız, yazılımsal çözücüye geçiliyor...")
-                        statusText.text = "Yazılımsal çözücü ile yeniden deneniyor..."
+                        tvStatus.text = "Yazılımsal çözücü ile yeniden deneniyor..."
                         Toast.makeText(
                             this@MainActivity,
                             "Donanım çözücü desteklemiyor, yazılımsal çözücü deneniyor...",
@@ -144,12 +196,9 @@ class MainActivity : AppCompatActivity() {
                         ).show()
                         initializePlayer(url)
                     } else {
-                        statusText.text = "Yayın açılamadı: ${error.errorCodeName}"
-                        Toast.makeText(
-                            this@MainActivity,
-                            "Yayın açılamadı (${error.errorCodeName})",
-                            Toast.LENGTH_LONG
-                        ).show()
+                        errorOverlay.visibility = View.VISIBLE
+                        tvError.text = "Yayın açılamadı: ${error.errorCodeName}"
+                        tvStatus.text = "Yayın açılamadı: ${error.errorCodeName}"
                     }
                 }
             })
