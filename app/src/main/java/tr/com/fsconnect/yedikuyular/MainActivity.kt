@@ -1,11 +1,18 @@
 package tr.com.fsconnect.yedikuyular
 
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -20,6 +27,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.google.android.material.button.MaterialButton
 import java.net.HttpURLConnection
@@ -49,6 +57,21 @@ class MainActivity : AppCompatActivity() {
     private var currentUrl: String = MERKEZ_URL
     private var useSoftwareDecoder: Boolean = false
     private var softwareFallbackAttempted: Boolean = false
+
+    private var isFullscreen: Boolean = false
+    private var zoomIndex: Int = 0
+    private val zoomModes = listOf(
+        "Zoom: 1x" to 1.0f,
+        "Zoom: 1.5x" to 1.5f,
+        "Zoom: 2x" to 2.0f,
+        "Zoom: Doldur" to -1.0f // RESIZE_MODE_ZOOM
+    )
+
+    // Tam ekrandan çıkarken eski parent/layout bilgilerini geri yüklemek için
+    private var savedPlayerParent: ViewGroup? = null
+    private var savedPlayerIndex: Int = -1
+    private var savedPlayerParams: ViewGroup.LayoutParams? = null
+    private val hiddenViewsInFullscreen = mutableListOf<Pair<View, Int>>()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val networkExecutor = Executors.newSingleThreadExecutor()
@@ -83,7 +106,14 @@ class MainActivity : AppCompatActivity() {
         tvZoomHint = findViewById(R.id.tvZoomHint)
 
         buildCameraButtons()
+        setupControls()
+        applyFocusStylingToAllButtons()
 
+        tvListInfo.text = "2 kamera hazır (Merkez / Zirve)"
+        startStream(currentUrl)
+    }
+
+    private fun setupControls() {
         btnRetry.setOnClickListener {
             useSoftwareDecoder = false
             softwareFallbackAttempted = false
@@ -96,8 +126,193 @@ class MainActivity : AppCompatActivity() {
             startStream(currentUrl)
         }
 
-        tvListInfo.text = "2 kamera hazır (Merkez / Zirve)"
-        startStream(currentUrl)
+        btnFullscreen.setOnClickListener { enterFullscreen() }
+        btnExitFullscreen.setOnClickListener { exitFullscreen() }
+
+        btnZoomControls.setOnClickListener { cycleZoom() }
+        btnZoom.setOnClickListener { cycleZoom() }
+
+        applyZoomState()
+    }
+
+    private fun cycleZoom() {
+        zoomIndex = (zoomIndex + 1) % zoomModes.size
+        applyZoomState()
+    }
+
+    private fun applyZoomState() {
+        val (label, scale) = zoomModes[zoomIndex]
+        btnZoomControls.text = label
+        btnZoom.text = label
+
+        if (scale < 0f) {
+            playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            playerView.scaleX = 1.0f
+            playerView.scaleY = 1.0f
+        } else {
+            playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            playerView.scaleX = scale
+            playerView.scaleY = scale
+        }
+
+        if (isFullscreen) {
+            tvZoomHint.text = label
+            tvZoomHint.visibility = View.VISIBLE
+            mainHandler.removeCallbacks(hideZoomHintRunnable)
+            mainHandler.postDelayed(hideZoomHintRunnable, 1800)
+        }
+    }
+
+    private val hideZoomHintRunnable = Runnable {
+        tvZoomHint.visibility = View.GONE
+    }
+
+    private fun enterFullscreen() {
+        if (isFullscreen) return
+        isFullscreen = true
+
+        val root = findViewById<ViewGroup>(android.R.id.content)
+        val topLayout = root.getChildAt(0) as? ViewGroup ?: return
+
+        hiddenViewsInFullscreen.clear()
+        for (i in 0 until topLayout.childCount) {
+            val child = topLayout.getChildAt(i)
+            if (child !== fullscreenTopBar && child !== tvZoomHint && !containsView(child, playerView)) {
+                hiddenViewsInFullscreen.add(child to child.visibility)
+                child.visibility = View.GONE
+            }
+        }
+
+        // Eğer playerView bir alt container içindeyse onu en üste alıp tam ekran yap
+        val currentParent = playerView.parent as? ViewGroup
+        if (currentParent != null && currentParent !== root) {
+            savedPlayerParent = currentParent
+            savedPlayerIndex = currentParent.indexOfChild(playerView)
+            savedPlayerParams = playerView.layoutParams
+            currentParent.removeView(playerView)
+            val fullParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            root.addView(playerView, fullParams)
+        }
+
+        fullscreenTopBar.bringToFront()
+        fullscreenTopBar.visibility = View.VISIBLE
+        tvZoomHint.bringToFront()
+
+        hideSystemBars()
+        applyZoomState()
+        btnZoom.requestFocus()
+    }
+
+    private fun exitFullscreen() {
+        if (!isFullscreen) return
+        isFullscreen = false
+
+        fullscreenTopBar.visibility = View.GONE
+        tvZoomHint.visibility = View.GONE
+
+        val root = findViewById<ViewGroup>(android.R.id.content)
+        if (savedPlayerParent != null && playerView.parent === root) {
+            root.removeView(playerView)
+            val targetIndex = savedPlayerIndex.coerceIn(0, savedPlayerParent!!.childCount)
+            savedPlayerParent!!.addView(playerView, targetIndex, savedPlayerParams)
+            savedPlayerParent = null
+        }
+
+        hiddenViewsInFullscreen.forEach { (view, visibility) ->
+            view.visibility = visibility
+        }
+        hiddenViewsInFullscreen.clear()
+
+        showSystemBars()
+        btnFullscreen.requestFocus()
+    }
+
+    private fun containsView(container: View, target: View): Boolean {
+        if (container === target) return true
+        if (container is ViewGroup) {
+            for (i in 0 until container.childCount) {
+                if (containsView(container.getChildAt(i), target)) return true
+            }
+        }
+        return false
+    }
+
+    private fun hideSystemBars() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let {
+                it.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                )
+        }
+    }
+
+    private fun showSystemBars() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && isFullscreen) {
+            exitFullscreen()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    private fun applyFocusStylingToAllButtons() {
+        val allButtons = listOf(
+            btnRetry,
+            btnRefresh,
+            btnZoomControls,
+            btnFullscreen,
+            btnZoom,
+            btnExitFullscreen
+        )
+        allButtons.forEach { applyTvFocusStyle(it) }
+    }
+
+    private fun applyTvFocusStyle(button: MaterialButton) {
+        val dp = resources.displayMetrics.density
+        val normalBg = ColorStateList.valueOf(Color.parseColor("#1E293B"))
+        val focusedBg = ColorStateList.valueOf(Color.parseColor("#0284C7"))
+        val normalStroke = ColorStateList.valueOf(Color.parseColor("#475569"))
+        val focusedStroke = ColorStateList.valueOf(Color.parseColor("#FFFFFF"))
+
+        button.isFocusable = true
+        button.isFocusableInTouchMode = true
+        button.setTextColor(Color.WHITE)
+        button.backgroundTintList = normalBg
+        button.strokeColor = normalStroke
+        button.strokeWidth = (1.5f * dp).toInt()
+
+        button.setOnFocusChangeListener { v, hasFocus ->
+            val btn = v as MaterialButton
+            if (hasFocus) {
+                btn.backgroundTintList = focusedBg
+                btn.strokeColor = focusedStroke
+                btn.strokeWidth = (3f * dp).toInt()
+                btn.animate().scaleX(1.03f).scaleY(1.03f).setDuration(120).start()
+            } else {
+                btn.backgroundTintList = normalBg
+                btn.strokeColor = normalStroke
+                btn.strokeWidth = (1.5f * dp).toInt()
+                btn.animate().scaleX(1.0f).scaleY(1.0f).setDuration(120).start()
+            }
+        }
     }
 
     private fun buildCameraButtons() {
@@ -113,6 +328,7 @@ class MainActivity : AppCompatActivity() {
                 isAllCaps = false
                 setOnClickListener { switchCamera(url, name) }
             }
+            applyTvFocusStyle(button)
             val params = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -204,6 +420,7 @@ class MainActivity : AppCompatActivity() {
 
         player = ExoPlayer.Builder(this, renderersFactory).build().also { exoPlayer ->
             playerView.player = exoPlayer
+            applyZoomState()
 
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.parse(url))
@@ -273,6 +490,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacks(hideZoomHintRunnable)
         networkExecutor.shutdownNow()
         releasePlayer()
     }
