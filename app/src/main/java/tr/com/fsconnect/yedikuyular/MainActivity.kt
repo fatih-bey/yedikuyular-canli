@@ -1,4 +1,4 @@
-package tr.com.fsconnect.yedikuyularcanli
+package tr.com.fsconnect.yedikuyular
 
 import android.net.Uri
 import android.os.Bundle
