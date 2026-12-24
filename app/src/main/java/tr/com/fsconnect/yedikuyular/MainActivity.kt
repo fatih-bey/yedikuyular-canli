@@ -57,7 +57,7 @@ class MainActivity : AppCompatActivity() {
         private const val TAG = "YedikuyularCam"
         private const val MERKEZ_URL = "https://fsconnect.com.tr/hls/yedikuyular/playlist.m3u8"
         private const val MERKEZ_START_URL = "https://kumanda.fsconnect.com.tr/yedikuyular/baslat"
-        private const val KUMANDA_TOKEN = "BURAYA_KUMANDA_TOKEN_YAZ"
+        private const val KUMANDA_TOKEN = "b10e0502ab92172d6c6f85256c320c5174d0e7a7195e8101"
         private const val ZIRVE_URL = "https://camstream.kahramanmaras.bel.tr/live/yedikuyularzirve.stream/playlist.m3u8"
     }
 
